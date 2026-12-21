@@ -63,16 +63,16 @@ async function completeIssue(issue, message) {
 
 async function processIssue(issue) {
   if (issue.pull_request || !issue.title?.startsWith(PREFIX)) return;
+  if (issue.user?.login?.toLowerCase() !== OWNER.toLowerCase()) {
+    await completeIssue(issue, 'Rejected: issue author is not the configured repository owner.');
+    return;
+  }
+
   const prior = await gh(`/repos/${OWNER}/${REPO}/issues/${issue.number}/comments?per_page=100`);
-  const completed = prior.some(comment => comment.body?.includes('VIVO-MCP-RESULT'));
-  if (completed) {
+  if (prior.some(comment => comment.body?.includes('VIVO-MCP-RESULT'))) {
     await gh(`/repos/${OWNER}/${REPO}/issues/${issue.number}`, {
       method: 'PATCH', body: JSON.stringify({ state: 'closed', state_reason: 'completed' })
     });
-    return;
-  }
-  if (issue.user?.login?.toLowerCase() !== OWNER.toLowerCase()) {
-    await completeIssue(issue, 'Rejected: issue author is not the configured repository owner.');
     return;
   }
 
@@ -97,12 +97,11 @@ async function processIssue(issue) {
       arguments: request.arguments || {}
     });
     const payload = JSON.stringify(result, null, 2);
-    await completeIssue(issue, `Vivo MCP result — tool: ${request.tool}\n\n\`\`\`json\n${payload.slice(0, 45000)}\n\`\`\``);
+    await completeIssue(issue, `VIVO-MCP-RESULT\nVivo MCP result — tool: ${request.tool}\n\n\\`\\`\\`json\n${payload.slice(0, 45000)}\n\\`\\`\\``);
   } catch (error) {
-    await completeIssue(issue, `Vivo MCP execution failed for ${request.tool}: ${String(error.message || error).slice(0, 3000)}`);
+    await completeIssue(issue, `VIVO-MCP-RESULT\nVivo MCP execution failed for ${request.tool}: ${String(error.message || error).slice(0, 3000)}`);
   }
 }
-
 let stopping = false;
 process.on('SIGTERM', () => { stopping = true; });
 process.on('SIGINT', () => { stopping = true; });
