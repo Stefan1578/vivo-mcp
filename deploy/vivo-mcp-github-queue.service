@@ -1,0 +1,22 @@
+[Unit]
+Description=Vivo MCP GitHub command queue bridge
+After=network-online.target vivo-mcp.service
+Wants=network-online.target
+Requires=vivo-mcp.service
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/vivo-mcp/github-queue.env
+ExecStart=/usr/local/bin/node /opt/vivo-mcp/src/github-queue-agent.js
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=/etc/vivo-mcp/bearer.token
+ReadOnlyPaths=/opt/vivo-mcp/src/github-queue-agent.js
+
+[Install]
+WantedBy=multi-user.target
