@@ -63,6 +63,14 @@ async function completeIssue(issue, message) {
 
 async function processIssue(issue) {
   if (issue.pull_request || !issue.title?.startsWith(PREFIX)) return;
+  const prior = await gh(`/repos/${OWNER}/${REPO}/issues/${issue.number}/comments?per_page=100`);
+  const completed = prior.some(comment => comment.body?.includes('VIVO-MCP-RESULT'));
+  if (completed) {
+    await gh(`/repos/${OWNER}/${REPO}/issues/${issue.number}`, {
+      method: 'PATCH', body: JSON.stringify({ state: 'closed', state_reason: 'completed' })
+    });
+    return;
+  }
   if (issue.user?.login?.toLowerCase() !== OWNER.toLowerCase()) {
     await completeIssue(issue, 'Rejected: issue author is not the configured repository owner.');
     return;
