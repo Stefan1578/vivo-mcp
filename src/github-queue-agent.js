@@ -97,7 +97,7 @@ async function processIssue(issue) {
       arguments: request.arguments || {}
     });
     const payload = JSON.stringify(result, null, 2);
-    await completeIssue(issue, `VIVO-MCP-RESULT\nVivo MCP result — tool: ${request.tool}\n\n\\`\\`\\`json\n${payload.slice(0, 45000)}\n\\`\\`\\``);
+    await completeIssue(issue, `VIVO-MCP-RESULT\nVivo MCP result — tool: ${request.tool}\n\n${payload.slice(0, 45000)}`);
   } catch (error) {
     await completeIssue(issue, `VIVO-MCP-RESULT\nVivo MCP execution failed for ${request.tool}: ${String(error.message || error).slice(0, 3000)}`);
   }
