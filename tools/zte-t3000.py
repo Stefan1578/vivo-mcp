@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI di gestione per ZTE T3000 tramite API goform autenticata.
+"""CLI di gestione per ZTE T3000 e MC889 tramite API goform autenticata.
 
 La password amministrativa viene chiesta con getpass e non viene salvata.
 La sessione HTTP puo' essere conservata in un cookie jar con permessi 0600.
@@ -22,8 +22,27 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-DEFAULT_HOST = os.environ.get("ZTE_T3000_HOST", "192.168.0.150")
-DEFAULT_SESSION = Path.home() / ".cache" / "zte-t3000" / "cookies.txt"
+PROFILES = {
+    "t3000": {
+        "label": "ZTE T3000",
+        "host": os.environ.get("ZTE_T3000_HOST", "192.168.0.150"),
+        "session": Path.home() / ".cache" / "zte-t3000" / "cookies.txt",
+        "password_env": "ZTE_T3000_PASSWORD",
+    },
+    "mc889": {
+        "label": "ZTE MC889",
+        "host": os.environ.get("ZTE_MC889_HOST", "192.168.254.1"),
+        "session": Path.home() / ".cache" / "zte-mc889" / "cookies.txt",
+        "password_env": "ZTE_MC889_PASSWORD",
+    },
+}
+
+
+def default_device() -> str:
+    env = os.environ.get("ZTE_DEVICE", "").lower()
+    if env in PROFILES:
+        return env
+    return "mc889" if "mc889" in Path(sys.argv[0]).name.lower() else "t3000"
 SENSITIVE_RE = re.compile(
     r"(password|passwd|psk|secret|token|imei|imsi|msisdn|gps|pin|puk)", re.I
 )
@@ -60,7 +79,9 @@ class ZteError(RuntimeError):
 
 
 class ZteClient:
-    def __init__(self, host: str, session_file: Path | None, timeout: float = 8.0):
+    def __init__(self, host: str, session_file: Path | None, timeout: float = 8.0, device: str = "t3000"):
+        self.device = device if device in PROFILES else "t3000"
+        self.label = PROFILES[self.device]["label"]
         self.base = f"http://{host}"
         self.timeout = timeout
         self.session_file = session_file
@@ -119,7 +140,7 @@ class ZteClient:
             headers={
                 "Referer": self.base + "/index.html",
                 "X-Requested-With": "XMLHttpRequest",
-                "User-Agent": "zte-t3000-cli/1.0",
+                "User-Agent": f"zte-{self.device}-cli/1.0",
                 "Accept": "application/json, text/javascript, */*; q=0.01",
             },
         )
@@ -130,7 +151,7 @@ class ZteClient:
             body = exc.read().decode("utf-8", "replace").strip()
             raise ZteError(f"HTTP {exc.code} da {path}: {body[:200]}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise ZteError(f"T3000 non raggiungibile a {self.base}: {exc}") from exc
+            raise ZteError(f"{self.label} non raggiungibile a {self.base}: {exc}") from exc
 
     @staticmethod
     def parse_json(raw: bytes) -> dict[str, Any]:
@@ -142,9 +163,9 @@ class ZteClient:
         try:
             value = json.loads(text)
         except json.JSONDecodeError as exc:
-            raise ZteError(f"Risposta non JSON dal T3000: {text[:200]!r}") from exc
+            raise ZteError(f"Risposta non JSON dal {self.label}: {text[:200]!r}") from exc
         if not isinstance(value, dict):
-            raise ZteError(f"Risposta JSON inattesa dal T3000: {value!r}")
+            raise ZteError(f"Risposta JSON inattesa dal {self.label}: {value!r}")
         return value
 
     def get_fields(self, fields: list[str]) -> dict[str, Any]:
@@ -169,17 +190,17 @@ class ZteClient:
         if self.is_logged_in():
             return
         if password is None:
-            password = os.environ.get("ZTE_T3000_PASSWORD")
+            password = os.environ.get(PROFILES[self.device]["password_env"])
         if not password:
             if not sys.stdin.isatty():
                 raise ZteError(
                     "Serve la password amministrativa: esegui il comando da terminale "
-                    "interattivo oppure imposta ZTE_T3000_PASSWORD solo per la sessione shell."
+                    f"interattivo oppure imposta {PROFILES[self.device]['password_env']} solo per la sessione shell."
                 )
-            password = getpass.getpass("Password amministrativa ZTE T3000: ")
+            password = getpass.getpass(f"Password amministrativa {self.label}: ")
         ld = str(self.get_fields(["LD"]).get("LD", ""))
         if not ld:
-            raise ZteError("Il T3000 non ha fornito il token LD per il login.")
+            raise ZteError(f"Il {self.label} non ha fornito il token LD per il login.")
         encoded = sha256_hex(sha256_hex(password) + ld)
         result = self.parse_json(
             self.request(
@@ -214,7 +235,7 @@ class ZteClient:
             )
         rd = str(self.get_fields(["RD"]).get("RD", ""))
         if not rd:
-            raise ZteError("Il T3000 non ha fornito il token RD per la scrittura.")
+            raise ZteError(f"Il {self.label} non ha fornito il token RD per la scrittura.")
         return sha256_hex(sha256_hex(self._rd_params[0] + self._rd_params[1]) + rd)
 
     def post_goform(
@@ -250,7 +271,45 @@ def print_kv(data: dict[str, Any], labels: list[tuple[str, str]]) -> None:
         print(f"{label:<{width}}  {value}")
 
 
+MC889_STATUS_FIELDS = [
+    "model_name", "wa_inner_version", "cr_version", "opms_wan_mode",
+    "opms_wan_auto_mode", "loginfo", "network_type", "network_provider",
+    "signalbar", "ppp_status", "modem_main_state", "simcard_roam",
+    "lan_ipaddr", "wan_ipaddr", "ipv6_wan_ipaddr", "realtime_tx_bytes",
+    "realtime_rx_bytes", "realtime_time", "monthly_tx_bytes",
+    "monthly_rx_bytes", "syslog_mode", "debug_level", "sntp_syn_done",
+]
+
+SIGNAL_FIELDS = [
+    "network_type", "network_provider", "signalbar", "rssi", "rscp",
+    "ecno", "sinr", "lte_rsrp", "lte_rsrq", "lte_snr", "lte_rssi",
+    "Z5g_rsrp", "Z5g_rsrq", "Z5g_sinr", "nr5g_rsrp", "nr5g_rsrq",
+    "nr5g_snr", "cell_id", "phy_cell_id", "lte_pci", "nr5g_pci",
+    "Z5g_CELL_ID", "Z5g_SA_band", "enodeb_id", "lte_band", "nr_band",
+    "ca_status", "lte_ca_pcell_band", "lte_ca_scell_band",
+    "nr_ca_pcell_band", "nr_ca_scell_band", "wan_lte_ca",
+    "ppp_status", "modem_main_state", "wan_ipaddr", "ipv6_wan_ipaddr",
+]
+
+
+def cmd_signal(client: ZteClient, args: argparse.Namespace) -> int:
+    client.ensure_auth()
+    data = client.get_fields(SIGNAL_FIELDS)
+    if args.json:
+        print_json(data)
+        return 0
+    print_kv(data, [(key, key) for key in SIGNAL_FIELDS])
+    return 0
+
+
 def cmd_status(client: ZteClient, args: argparse.Namespace) -> int:
+    if client.device == "mc889":
+        data = client.get_fields(MC889_STATUS_FIELDS)
+        if args.json:
+            print_json(data)
+            return 0
+        print_kv(data, [(key, key) for key in MC889_STATUS_FIELDS])
+        return 0
     fields = [
         "model_name",
         "cr_version",
@@ -465,15 +524,18 @@ def cmd_set(client: ZteClient, args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    device = default_device()
     parser = argparse.ArgumentParser(
-        prog="zte-t3000",
-        description="Gestione ZTE T3000 tramite API goform autenticata.",
+        prog=f"zte-{device}",
+        description="Gestione ZTE T3000/MC889 tramite API goform autenticata.",
     )
-    parser.add_argument("--host", default=DEFAULT_HOST, help="IP/host del T3000")
+    parser.add_argument("--device", choices=sorted(PROFILES), default=device,
+                        help="dispositivo: t3000 (.150) o mc889 (192.168.254.1)")
+    parser.add_argument("--host", default=None, help="IP/host (default: profilo dispositivo)")
     parser.add_argument(
         "--session-file",
-        default=str(DEFAULT_SESSION),
-        help="Cookie jar della sessione admin",
+        default=None,
+        help="Cookie jar della sessione admin (default: profilo dispositivo)",
     )
     parser.add_argument(
         "--no-session",
@@ -493,6 +555,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("logout", help="Chiude la sessione amministrativa")
     p.set_defaults(func=lambda c, a: (print_json(c.logout()), 0)[1])
 
+    p = sub.add_parser("signal", help="Segnale cellulare dettagliato (MC889, richiede login)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_signal)
+
     p = sub.add_parser("clients", help="Client restituiti da lan_station_list")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_clients)
@@ -505,7 +571,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lines", type=int, default=100)
     p.set_defaults(func=cmd_log)
 
-    p = sub.add_parser("reboot", help="Riavvia il T3000")
+    p = sub.add_parser("reboot", help="Riavvia il dispositivo")
     p.add_argument("--yes", action="store_true", help="Conferma esplicita del riavvio")
     p.set_defaults(func=lambda c, a: cmd_set(c, argparse.Namespace(
         goform_id="REBOOT_DEVICE", params=[], yes=a.yes
@@ -527,8 +593,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    session_file = None if args.no_session else Path(args.session_file).expanduser()
-    client = ZteClient(args.host, session_file, args.timeout)
+    profile = PROFILES[args.device]
+    host = args.host or profile["host"]
+    if args.no_session:
+        session_file = None
+    elif args.session_file:
+        session_file = Path(args.session_file).expanduser()
+    else:
+        session_file = profile["session"]
+    client = ZteClient(host, session_file, args.timeout, device=args.device)
     try:
         return int(args.func(client, args))
     except ZteError as exc:
