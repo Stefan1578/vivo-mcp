@@ -112,6 +112,15 @@ export function addMc889Tools(server, audit = async () => {}) {
       return text(parseJson(await runCli(['signal', '--json'])));
     });
 
+  tool('mc889_bands', 'ZTE MC889 band selection',
+    'Band-selection page data of the ZTE MC889 (hidden in the operator web UI, exposed via goform): network mode selection, currently active LTE band/channel and 5G NR band/channel, enabled LTE bands decoded from the lte_band_lock mask, enabled NR bands (all/SA/NSA lists), cell-lock fields, carrier-aggregation state and secondary-cell info. Read-only; requires the cached admin session. Changing bands is a separate explicit mc889_set request and can drop the WAN.',
+    {},
+    async () => {
+      const login = await requireSession();
+      if (login) return login;
+      return text(parseJson(await runCli(['bands', '--json'])));
+    });
+
   tool('mc889_get', 'ZTE MC889 goform fields',
     'Read named goform fields from the ZTE MC889. Sensitive fields (password, PSK, secret, token, IMEI/IMSI, PIN/PUK, GPS) are blocked or redacted by the CLI and cannot be revealed through MCP. Set authenticated=false only for fields the device exposes without login.',
     {

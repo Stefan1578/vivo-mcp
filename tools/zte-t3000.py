@@ -383,6 +383,44 @@ def parse_station_list(value: Any) -> list[dict[str, Any]]:
     return []
 
 
+BAND_FIELDS = [
+    "net_select", "net_select_mode", "network_type", "network_provider",
+    "wan_active_band", "wan_active_channel", "lte_band", "bandwidth",
+    "nr5g_action_band", "nr5g_action_channel", "nr5g_action_nsa_band",
+    "nr5g_action_sa_band", "lte_band_lock", "nr5g_band_lock",
+    "nr5g_sa_band_lock", "nr5g_nsa_band_lock", "lte_pci_lock",
+    "lte_earfcn_lock", "wan_lte_ca", "lte_ca_pcell_band",
+    "lte_ca_pcell_freq", "lte_ca_pcell_bandwidth", "lte_ca_scell_band",
+    "lte_ca_scell_bandwidth", "lte_multi_ca_scell_info",
+    "lte_multi_ca_scell_sig_info", "rmcc", "rmnc",
+]
+
+
+def decode_lte_band_mask(value: str) -> list[int]:
+    try:
+        mask = int(str(value), 0)
+    except (TypeError, ValueError):
+        return []
+    return [band + 1 for band in range(64) if mask >> band & 1]
+
+
+def cmd_bands(client: ZteClient, args: argparse.Namespace) -> int:
+    """Pagina selezione bande: l'UI operatore la nasconde, i campi goform ci sono."""
+    client.ensure_auth()
+    data = client.get_fields(BAND_FIELDS)
+    data["lte_bands_enabled"] = decode_lte_band_mask(data.get("lte_band_lock", ""))
+    for key in ("nr5g_band_lock", "nr5g_sa_band_lock", "nr5g_nsa_band_lock"):
+        raw = str(data.get(key) or "")
+        data[key + "_list"] = [int(x) for x in raw.split(",") if x.strip().isdigit()]
+    if args.json:
+        print_json(data)
+        return 0
+    print_kv(data, [(key, key) for key in BAND_FIELDS])
+    print(f"{'lte_bands_enabled':<28}  {data['lte_bands_enabled']}")
+    print(f"{'nr5g_bands_enabled':<28}  {data['nr5g_band_lock_list']}")
+    return 0
+
+
 def cmd_clients(client: ZteClient, args: argparse.Namespace) -> int:
     client.ensure_auth()
     data = client.get_fields(["lan_station_list"])
@@ -558,6 +596,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("signal", help="Segnale cellulare dettagliato (MC889, richiede login)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_signal)
+
+    p = sub.add_parser("bands", help="Selezione bande LTE/5G: attive, abilitate, lock (MC889)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_bands)
 
     p = sub.add_parser("clients", help="Client restituiti da lan_station_list")
     p.add_argument("--json", action="store_true")
