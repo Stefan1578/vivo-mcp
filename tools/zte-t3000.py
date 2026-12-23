@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""CLI di gestione per ZTE T3000 tramite API goform autenticata.
+
+La password amministrativa viene chiesta con getpass e non viene salvata.
+La sessione HTTP puo' essere conservata in un cookie jar con permessi 0600.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import hashlib
+import http.cookiejar
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DEFAULT_HOST = os.environ.get("ZTE_T3000_HOST", "192.168.0.150")
+DEFAULT_SESSION = Path.home() / ".cache" / "zte-t3000" / "cookies.txt"
+SENSITIVE_RE = re.compile(
+    r"(password|passwd|psk|secret|token|imei|imsi|msisdn|gps|pin|puk)", re.I
+)
+BLOCKED_GOFORM = {
+    "LOGIN",
+    "LOGOUT",
+    "DEVELOPER_OPTION_LOGIN",
+    "RESTORE_FACTORY_SETTINGS",
+    "SHUTDOWN_DEVICE",
+}
+
+
+def sha256_hex(value: str) -> str:
+    # L'implementazione SHA256 dell'interfaccia ZTE restituisce hex maiuscolo;
+    # il firmware confronta la stringa in modo case-sensitive.
+    return hashlib.sha256(value.encode("utf-8")).hexdigest().upper()
+
+
+def redact(value: Any, show_sensitive: bool = False) -> Any:
+    if show_sensitive:
+        return value
+    if isinstance(value, dict):
+        return {
+            key: ("<redacted>" if SENSITIVE_RE.search(str(key)) else redact(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    return value
+
+
+class ZteError(RuntimeError):
+    pass
+
+
+class ZteClient:
+    def __init__(self, host: str, session_file: Path | None, timeout: float = 8.0):
+        self.base = f"http://{host}"
+        self.timeout = timeout
+        self.session_file = session_file
+        self.cookies = http.cookiejar.MozillaCookieJar(
+            str(session_file) if session_file else None
+        )
+        if session_file and session_file.exists():
+            try:
+                self.cookies.load(ignore_discard=True, ignore_expires=True)
+            except (OSError, http.cookiejar.LoadError):
+                pass
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.cookies)
+        )
+        self._rd_params: tuple[str, str] | None = None
+
+    def save_session(self) -> None:
+        if not self.session_file:
+            return
+        self.session_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.session_file.parent, 0o700)
+        except OSError:
+            pass
+        self.cookies.save(ignore_discard=True, ignore_expires=True)
+        try:
+            os.chmod(self.session_file, 0o600)
+        except OSError:
+            pass
+
+    def clear_session(self) -> None:
+        self.cookies.clear()
+        if self.session_file:
+            try:
+                self.session_file.unlink()
+            except FileNotFoundError:
+                pass
+
+    def request(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        method: str = "GET",
+    ) -> bytes:
+        params = params or {}
+        url = self.base + path
+        data = None
+        if method == "GET" and params:
+            url += "?" + urllib.parse.urlencode(params)
+        elif method == "POST":
+            data = urllib.parse.urlencode(params).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={
+                "Referer": self.base + "/index.html",
+                "X-Requested-With": "XMLHttpRequest",
+                "User-Agent": "zte-t3000-cli/1.0",
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+            },
+        )
+        try:
+            with self.opener.open(req, timeout=self.timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace").strip()
+            raise ZteError(f"HTTP {exc.code} da {path}: {body[:200]}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise ZteError(f"T3000 non raggiungibile a {self.base}: {exc}") from exc
+
+    @staticmethod
+    def parse_json(raw: bytes) -> dict[str, Any]:
+        text = raw.decode("utf-8", "replace").strip()
+        if text.startswith("(") and text.endswith(")"):
+            text = text[1:-1].strip()
+        if not text:
+            return {}
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ZteError(f"Risposta non JSON dal T3000: {text[:200]!r}") from exc
+        if not isinstance(value, dict):
+            raise ZteError(f"Risposta JSON inattesa dal T3000: {value!r}")
+        return value
+
+    def get_fields(self, fields: list[str]) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "isTest": "false",
+            "cmd": ",".join(fields),
+            "_": int(time.time() * 1000),
+        }
+        if len(fields) > 1:
+            params["multi_data"] = "1"
+        return self.parse_json(
+            self.request("/goform/goform_get_cmd_process", params, "GET")
+        )
+
+    def is_logged_in(self) -> bool:
+        try:
+            return self.get_fields(["loginfo"]).get("loginfo") == "ok"
+        except ZteError:
+            return False
+
+    def login(self, password: str | None = None) -> None:
+        if self.is_logged_in():
+            return
+        if password is None:
+            password = os.environ.get("ZTE_T3000_PASSWORD")
+        if not password:
+            if not sys.stdin.isatty():
+                raise ZteError(
+                    "Serve la password amministrativa: esegui il comando da terminale "
+                    "interattivo oppure imposta ZTE_T3000_PASSWORD solo per la sessione shell."
+                )
+            password = getpass.getpass("Password amministrativa ZTE T3000: ")
+        ld = str(self.get_fields(["LD"]).get("LD", ""))
+        if not ld:
+            raise ZteError("Il T3000 non ha fornito il token LD per il login.")
+        encoded = sha256_hex(sha256_hex(password) + ld)
+        result = self.parse_json(
+            self.request(
+                "/goform/goform_set_cmd_process",
+                {"isTest": "false", "goformId": "LOGIN", "password": encoded},
+                "POST",
+            )
+        )
+        code = str(result.get("result", ""))
+        if code not in {"0", "4"}:
+            messages = {
+                "1": "login rifiutato",
+                "2": "un altro utente risulta gia' collegato",
+                "3": "password amministrativa errata",
+                "5": "login bloccato o riservato all'interfaccia locale/LCD",
+            }
+            raise ZteError(messages.get(code, f"login fallito, result={code!r}"))
+        self.save_session()
+        if not self.is_logged_in():
+            raise ZteError("Login accettato ma sessione non verificata (loginfo != ok).")
+
+    def ensure_auth(self) -> None:
+        if not self.is_logged_in():
+            self.login()
+
+    def ad_token(self) -> str:
+        if self._rd_params is None:
+            versions = self.get_fields(["wa_inner_version", "cr_version"])
+            self._rd_params = (
+                str(versions.get("wa_inner_version", "")),
+                str(versions.get("cr_version", "")),
+            )
+        rd = str(self.get_fields(["RD"]).get("RD", ""))
+        if not rd:
+            raise ZteError("Il T3000 non ha fornito il token RD per la scrittura.")
+        return sha256_hex(sha256_hex(self._rd_params[0] + self._rd_params[1]) + rd)
+
+    def post_goform(
+        self, goform_id: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "isTest": "false",
+            "goformId": goform_id,
+        }
+        payload.update(params or {})
+        if goform_id not in {"LOGIN", "SET_WEB_LANGUAGE"}:
+            payload["AD"] = self.ad_token()
+        return self.parse_json(
+            self.request("/goform/goform_set_cmd_process", payload, "POST")
+        )
+
+    def logout(self) -> dict[str, Any]:
+        result = self.post_goform("LOGOUT")
+        self.clear_session()
+        return result
+
+
+def print_json(value: Any, show_sensitive: bool = False) -> None:
+    print(json.dumps(redact(value, show_sensitive), indent=2, ensure_ascii=False))
+
+
+def print_kv(data: dict[str, Any], labels: list[tuple[str, str]]) -> None:
+    width = max(len(label) for label, _ in labels)
+    for label, key in labels:
+        value = data.get(key, "")
+        if value == "":
+            value = "-"
+        print(f"{label:<{width}}  {value}")
+
+
+def cmd_status(client: ZteClient, args: argparse.Namespace) -> int:
+    fields = [
+        "model_name",
+        "cr_version",
+        "wa_version",
+        "web_version",
+        "opms_wan_mode",
+        "opms_wan_auto_mode",
+        "loginfo",
+        "lan_ipaddr",
+        "wan_ipaddr",
+        "port_status",
+        "mwan_wanlan1_link_state",
+        "mwan_wanlan1_link_mode",
+        "mwan_wanlan2_link_state",
+        "mwan_wanlan2_link_mode",
+        "wifi_onoff_state",
+        "wifi_chip1_ssid1_access_sta_num",
+        "wifi_chip2_ssid1_access_sta_num",
+        "wifi_chip1_ssid2_access_sta_num",
+        "wifi_chip2_ssid2_access_sta_num",
+        "app_debug_mode",
+        "developer_option_loginfo",
+        "syslog_mode",
+        "debug_level",
+        "sntp_syn_done",
+    ]
+    data = client.get_fields(fields)
+    if args.json:
+        print_json(data)
+        return 0
+    print_kv(
+        data,
+        [
+            ("Modello", "model_name"),
+            ("Firmware", "cr_version"),
+            ("Versione web", "web_version"),
+            ("Modalita'", "opms_wan_mode"),
+            ("Modalita' auto", "opms_wan_auto_mode"),
+            ("Sessione admin", "loginfo"),
+            ("IP LAN", "lan_ipaddr"),
+            ("IP WAN", "wan_ipaddr"),
+            ("Porte", "port_status"),
+            ("WAN/LAN1 link", "mwan_wanlan1_link_state"),
+            ("WAN/LAN1 modo", "mwan_wanlan1_link_mode"),
+            ("WAN/LAN2 link", "mwan_wanlan2_link_state"),
+            ("WAN/LAN2 modo", "mwan_wanlan2_link_mode"),
+            ("Wi-Fi attivo", "wifi_onoff_state"),
+            ("Client 2,4 GHz", "wifi_chip1_ssid1_access_sta_num"),
+            ("Client 5 GHz", "wifi_chip2_ssid1_access_sta_num"),
+            ("Client guest 2,4", "wifi_chip1_ssid2_access_sta_num"),
+            ("Client guest 5", "wifi_chip2_ssid2_access_sta_num"),
+            ("Debug app", "app_debug_mode"),
+            ("Developer login", "developer_option_loginfo"),
+            ("Syslog mode", "syslog_mode"),
+            ("Debug level", "debug_level"),
+            ("SNTP sincronizzato", "sntp_syn_done"),
+        ],
+    )
+    return 0
+
+
+def parse_station_list(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+        return parse_station_list(parsed)
+    return []
+
+
+def cmd_clients(client: ZteClient, args: argparse.Namespace) -> int:
+    client.ensure_auth()
+    data = client.get_fields(["lan_station_list"])
+    stations = parse_station_list(data.get("lan_station_list") or data.get("station_list"))
+    if args.json:
+        print_json(stations)
+        return 0
+    if not stations:
+        print("Nessun client restituito da lan_station_list.")
+        return 0
+    print(f"{'Hostname':<28} {'IP':<16} {'MAC':<18} {'SSID idx':<8} Tipo")
+    for station in stations:
+        print(
+            f"{str(station.get('hostname') or '-'):<28} "
+            f"{str(station.get('ip_addr') or '-'):<16} "
+            f"{str(station.get('mac_addr') or '-'):<18} "
+            f"{str(station.get('ssid_index', '-')):<8} "
+            f"{station.get('addr_type', '-')}"
+        )
+    return 0
+
+
+def cmd_wifi(client: ZteClient, args: argparse.Namespace) -> int:
+    client.ensure_auth()
+    fields = [
+        "wifi_onoff_state",
+        "guest_switch",
+        "wifi_start_mode",
+        "wifi_lbd_enable",
+        "mesh_switch",
+        "mesh_role",
+        "wifi_chip1_ssid1_ssid",
+        "wifi_chip1_ssid1_auth_mode",
+        "wifi_chip1_ssid1_access_sta_num",
+        "wifi_chip1_ssid1_max_access_num",
+        "wifi_chip1_ssid1_wifi_coverage",
+        "wifi_chip2_ssid1_ssid",
+        "wifi_chip2_ssid1_auth_mode",
+        "wifi_chip2_ssid1_access_sta_num",
+        "wifi_chip2_ssid1_max_access_num",
+        "wifi_chip1_ssid2_ssid",
+        "wifi_chip1_ssid2_access_sta_num",
+        "wifi_chip2_ssid2_ssid",
+        "wifi_chip2_ssid2_access_sta_num",
+        "m_HideSSID",
+    ]
+    data = client.get_fields(fields)
+    if args.json:
+        print_json(data)
+        return 0
+    print_kv(
+        data,
+        [
+            ("Wi-Fi attivo", "wifi_onoff_state"),
+            ("Guest attivo", "guest_switch"),
+            ("Modo Wi-Fi", "wifi_start_mode"),
+            ("Band steering", "wifi_lbd_enable"),
+            ("Mesh attivo", "mesh_switch"),
+            ("Ruolo mesh", "mesh_role"),
+            ("SSID 2,4 GHz", "wifi_chip1_ssid1_ssid"),
+            ("Auth 2,4 GHz", "wifi_chip1_ssid1_auth_mode"),
+            ("Client 2,4 GHz", "wifi_chip1_ssid1_access_sta_num"),
+            ("Max client 2,4", "wifi_chip1_ssid1_max_access_num"),
+            ("Copertura 2,4", "wifi_chip1_ssid1_wifi_coverage"),
+            ("SSID 5 GHz", "wifi_chip2_ssid1_ssid"),
+            ("Auth 5 GHz", "wifi_chip2_ssid1_auth_mode"),
+            ("Client 5 GHz", "wifi_chip2_ssid1_access_sta_num"),
+            ("Max client 5", "wifi_chip2_ssid1_max_access_num"),
+            ("SSID guest 2,4", "wifi_chip1_ssid2_ssid"),
+            ("Client guest 2,4", "wifi_chip1_ssid2_access_sta_num"),
+            ("SSID guest 5", "wifi_chip2_ssid2_ssid"),
+            ("Client guest 5", "wifi_chip2_ssid2_access_sta_num"),
+            ("SSID nascosto", "m_HideSSID"),
+        ],
+    )
+    return 0
+
+
+def cmd_log(client: ZteClient, args: argparse.Namespace) -> int:
+    client.ensure_auth()
+    info = client.get_fields(["syslog_mode", "debug_level"])
+    try:
+        raw = client.request("/messages")
+    except ZteError as exc:
+        if "HTTP 404" in str(exc):
+            raise ZteError(
+                "log non disponibile su questo firmware/modalita': /messages risponde 404 "
+                f"(syslog_mode={info.get('syslog_mode') or '-'}, "
+                f"debug_level={info.get('debug_level') or '-'}). "
+                "Gli altri comandi autenticati funzionano."
+            ) from exc
+        raise
+    text = raw.decode("utf-8", "replace")
+    lines = text.splitlines()
+    if args.lines > 0:
+        lines = lines[-args.lines :]
+    if lines:
+        print("\n".join(lines))
+    else:
+        print(
+            "Log vuoto. Stato syslog: "
+            f"mode={info.get('syslog_mode', '-')}, debug_level={info.get('debug_level', '-')}. "
+            "Nell'interfaccia web il log viene mostrato quando debug_level=7."
+        )
+    return 0
+
+
+def cmd_get(client: ZteClient, args: argparse.Namespace) -> int:
+    sensitive = [field for field in args.fields if SENSITIVE_RE.search(field)]
+    if sensitive and not args.show_sensitive:
+        raise ZteError(
+            "Campi sensibili bloccati: "
+            + ", ".join(sensitive)
+            + ". Usa --show-sensitive solo se ti servono davvero."
+        )
+    if args.auth:
+        client.ensure_auth()
+    print_json(client.get_fields(args.fields), args.show_sensitive)
+    return 0
+
+
+def cmd_set(client: ZteClient, args: argparse.Namespace) -> int:
+    goform_id = args.goform_id.upper()
+    if goform_id in BLOCKED_GOFORM:
+        raise ZteError(f"goformId {goform_id} bloccato nel CLI generico.")
+    if not args.yes:
+        raise ZteError("Scrittura non eseguita: aggiungi --yes dopo aver verificato i parametri.")
+    params: dict[str, str] = {}
+    for item in args.params:
+        if "=" not in item:
+            raise ZteError(f"Parametro non valido {item!r}: usa chiave=valore.")
+        key, value = item.split("=", 1)
+        if key in {"isTest", "goformId", "AD"}:
+            raise ZteError(f"Parametro riservato non modificabile: {key}")
+        params[key] = value
+    client.ensure_auth()
+    print_json(client.post_goform(goform_id, params))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="zte-t3000",
+        description="Gestione ZTE T3000 tramite API goform autenticata.",
+    )
+    parser.add_argument("--host", default=DEFAULT_HOST, help="IP/host del T3000")
+    parser.add_argument(
+        "--session-file",
+        default=str(DEFAULT_SESSION),
+        help="Cookie jar della sessione admin",
+    )
+    parser.add_argument(
+        "--no-session",
+        action="store_true",
+        help="Non leggere/salvare la sessione su disco",
+    )
+    parser.add_argument("--timeout", type=float, default=8.0)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("status", help="Stato generale, senza chiedere password")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("login-test", help="Verifica login amministrativo e salva sessione")
+    p.set_defaults(func=lambda c, a: (c.login(), print("Login amministrativo OK."), 0)[2])
+
+    p = sub.add_parser("logout", help="Chiude la sessione amministrativa")
+    p.set_defaults(func=lambda c, a: (print_json(c.logout()), 0)[1])
+
+    p = sub.add_parser("clients", help="Client restituiti da lan_station_list")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_clients)
+
+    p = sub.add_parser("wifi", help="Stato Wi-Fi, SSID e client per banda")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_wifi)
+
+    p = sub.add_parser("log", help="Ultime righe del log /messages")
+    p.add_argument("--lines", type=int, default=100)
+    p.set_defaults(func=cmd_log)
+
+    p = sub.add_parser("reboot", help="Riavvia il T3000")
+    p.add_argument("--yes", action="store_true", help="Conferma esplicita del riavvio")
+    p.set_defaults(func=lambda c, a: cmd_set(c, argparse.Namespace(
+        goform_id="REBOOT_DEVICE", params=[], yes=a.yes
+    )))
+
+    p = sub.add_parser("get", help="Legge campi goform grezzi")
+    p.add_argument("fields", nargs="+")
+    p.add_argument("--auth", action="store_true", help="Autenticati prima della lettura")
+    p.add_argument("--show-sensitive", action="store_true")
+    p.set_defaults(func=cmd_get)
+
+    p = sub.add_parser("set", help="Invia un goformId di scrittura generico")
+    p.add_argument("goform_id")
+    p.add_argument("params", nargs="*", help="Parametri chiave=valore")
+    p.add_argument("--yes", action="store_true", help="Conferma esplicita della scrittura")
+    p.set_defaults(func=cmd_set)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    session_file = None if args.no_session else Path(args.session_file).expanduser()
+    client = ZteClient(args.host, session_file, args.timeout)
+    try:
+        return int(args.func(client, args))
+    except ZteError as exc:
+        print(f"Errore: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrotto.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

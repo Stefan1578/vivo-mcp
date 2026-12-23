@@ -14,6 +14,7 @@ import * as dcHandlers from '/opt/vivo-mcp/vendor/desktop-commander/dist/handler
 import * as dcSchemas from '/opt/vivo-mcp/vendor/desktop-commander/dist/tools/schemas.js';
 import { addFutureTools } from './futureTools.js';
 import { addExtraTools } from './extraTools.js';
+import { addZteTools } from './zteTools.js';
 import { configManager as dcConfigManager } from '/opt/vivo-mcp/vendor/desktop-commander/dist/config-manager.js';
 import { getConfig as dcGetConfig, setConfigValue as dcSetConfigValue } from '/opt/vivo-mcp/vendor/desktop-commander/dist/tools/config.js';
 import { getUsageStats as dcGetUsageStats } from '/opt/vivo-mcp/vendor/desktop-commander/dist/tools/usage.js';
@@ -812,6 +813,7 @@ function makeServer() {
 
   addFutureTools(server);
   addExtraTools(server, audit);
+  addZteTools(server, audit);
   return server;
 }
 
