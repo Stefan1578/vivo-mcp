@@ -186,8 +186,10 @@ class ZteClient:
         except ZteError:
             return False
 
-    def login(self, password: str | None = None) -> None:
-        if self.is_logged_in():
+    def login(self, password: str | None = None, force: bool = False) -> None:
+        # force: loginfo puo' dire ok per una sessione altrui/scaduta mentre
+        # i campi autenticati restano vuoti (visto su MC889 2026-12-24).
+        if not force and self.is_logged_in():
             return
         if password is None:
             password = os.environ.get(PROFILES[self.device]["password_env"])
