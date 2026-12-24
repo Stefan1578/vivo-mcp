@@ -529,6 +529,14 @@ def cmd_ca_wake(client: ZteClient, args: argparse.Namespace) -> int:
         original_mask = int(str(before.get("lte_band_lock") or "0"), 0)
     except ValueError:
         original_mask = 0
+    def relogin() -> None:
+        # Ogni BAND_SELECT fa riregistrare il modem e uccide la sessione admin:
+        # senza login forzato la seconda apply risponde failure (test 2026-12-24).
+        password = os.environ.get(PROFILES[client.device]["password_env"], "")
+        if password:
+            client.clear_session()
+            client.login(password, force=True)
+
     step1_bands = [b for b in bands if b != args.toggle]
     steps = []
     result1 = apply_lte_bands(client, lte_band_mask(step1_bands))
@@ -540,6 +548,7 @@ def cmd_ca_wake(client: ZteClient, args: argparse.Namespace) -> int:
                     "error": "Maschera non applicata (AD/sessione/permessi?): nessuna seconda apply eseguita."})
         return 1
     time.sleep(args.pause)
+    relogin()
     result2 = apply_lte_bands(client, lte_band_mask(bands))
     snap2 = wait_mask(client, lte_band_mask(bands))
     steps.append({"apply_bands": bands, "mask": hex(lte_band_mask(bands)),
@@ -547,12 +556,14 @@ def cmd_ca_wake(client: ZteClient, args: argparse.Namespace) -> int:
     if int(str(snap2.get("lte_band_lock") or "0"), 0) != lte_band_mask(bands):
         # Un solo retry, poi tentativo di ripristino maschera originale.
         time.sleep(args.pause)
+        relogin()
         retry = apply_lte_bands(client, lte_band_mask(bands))
         snap2 = wait_mask(client, lte_band_mask(bands))
         steps.append({"retry_bands": bands, "response": retry,
                       "mask_readback": snap2.get("lte_band_lock")})
     if args.restore_original and original_mask and original_mask != lte_band_mask(bands):
         time.sleep(args.pause)
+        relogin()
         result3 = apply_lte_bands(client, original_mask)
         snap3 = wait_mask(client, original_mask)
         steps.append({"restore_original_mask": hex(original_mask), "response": result3,
@@ -560,6 +571,7 @@ def cmd_ca_wake(client: ZteClient, args: argparse.Namespace) -> int:
     # Osserva l'aggregazione: a riposo la CA puo' disattivarsi, conta il massimo visto.
     best: list[int] = []
     deadline = time.time() + args.observe
+    relogin()
     after = ca_snapshot(client)
     while True:
         if len(after["aggregated_lte_bands"]) > len(best):
@@ -761,7 +773,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bands", default="1,3,7,20", help="Bande LTE finali, es. 1,3,7,20")
     p.add_argument("--toggle", type=int, default=1, help="Banda da deselezionare e riselezionare (mai 7 o 20: portanti sempre selezionate)")
     p.add_argument("--pause", type=float, default=12.0, help="Secondi tra le due apply")
-    p.add_argument("--observe", type=float, default=90.0, help="Secondi di osservazione CA dopo")
+    p.add_argument("--observe", type=float, default=60.0, help="Secondi di osservazione CA dopo")
     p.add_argument("--restore-original", action="store_true",
                    help="Alla fine riapplica la maschera originale (tutte le bande)")
     p.add_argument("--yes", action="store_true", help="Conferma: puo' interrompere la WAN")
