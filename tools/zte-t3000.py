@@ -506,6 +506,19 @@ def cmd_ca_wake(client: ZteClient, args: argparse.Namespace) -> int:
         raise ZteError("--bands deve includere sempre B7 e B20 (portanti sempre selezionate).")
     client.ensure_auth()
     before = ca_snapshot(client)
+    if not before["aggregated_lte_bands"] or not before.get("lte_band_lock"):
+        # Sessione fantasma: loginfo ok ma campi vuoti. Login forzato se la
+        # password e' disponibile via ambiente (guardia: credenziale cifrata).
+        password = os.environ.get(PROFILES[client.device]["password_env"], "")
+        if password:
+            client.clear_session()
+            client.login(password, force=True)
+            before = ca_snapshot(client)
+        if not before["aggregated_lte_bands"] or not before.get("lte_band_lock"):
+            raise ZteError(
+                "Sessione MC889 non valida (campi CA vuoti) e login forzato non "
+                "possibile/riuscito: nessuna apply eseguita."
+            )
     anchor = str(before.get("lte_band") or before.get("lte_ca_pcell_band") or "")
     if anchor.isdigit() and int(anchor) == args.toggle:
         raise ZteError(
