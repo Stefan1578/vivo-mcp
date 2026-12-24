@@ -265,8 +265,24 @@ function registerDesktopCommanderTools(server) {
   }
 }
 
+// Tools removed 2026-12-24 at the owner's request: duplicated by the
+// assistants' native capabilities, not configured (Home Assistant,
+// Telegram), or broken on the device firmware (ZTE log endpoints).
+// Registration is skipped centrally so re-enabling is a one-line change.
+const DISABLED_TOOLS = new Set([
+  'web_search', 'web_open', 'news_search', 'github_search',
+  'give_feedback_to_desktop_commander',
+  'home_assistant_states', 'home_assistant_call',
+  'send_telegram_notification', 'zte_t3000_log', 'mc889_log'
+]);
+
 function makeServer() {
   const server = new McpServer({ name: 'vivo-lan-control', version: '0.4.1' });
+  for (const method of ['registerTool', 'tool']) {
+    const original = server[method].bind(server);
+    server[method] = (name, ...rest) =>
+      DISABLED_TOOLS.has(name) ? undefined : original(name, ...rest);
+  }
   registerDesktopCommanderTools(server);
 
   server.registerTool('web_search', {
