@@ -15,6 +15,10 @@ const execFileAsync = promisify(execFile);
 const CLI = process.env.ZTE_MC889_CLI || '/usr/local/bin/zte-mc889';
 const SESSION_CANDIDATES = [
   process.env.ZTE_MC889_SESSION_FILE,
+  // Guard session first: mc889-ca-guard refreshes it every 15 min in daytime
+  // with its encrypted credential, so it is the most reliable one. The user
+  // session expires after ~10 min or when another login displaces it.
+  '/var/lib/mc889-ca-guard/cookies.txt',
   '/home/stefan1578/.cache/zte-mc889/cookies.txt',
   '/root/.cache/zte-mc889/cookies.txt'
 ].filter(Boolean);
@@ -138,6 +142,21 @@ export function addMc889Tools(server, audit = async () => {}) {
       if (args.toggle_band) cliArgs.push('--toggle', String(args.toggle_band));
       if (args.restore_original) cliArgs.push('--restore-original');
       return text(parseJson(await runCli(cliArgs, 300000)));
+    });
+
+  tool('mc889_nr_lock', 'ZTE MC889 NR band lock',
+    'Set the enabled 5G NR band list on the MC889 (goform WAN_PERFORM_NR5G_BAND_LOCK, verified live 2026-12-24 with 38,78 applied to generic/SA/NSA lists, ENDC n78 and PPP unchanged). Hard user rule: n78 is the main WindTre 5G band and must always stay enabled; other bands such as n3 DSS from another BTS can steal the NR leg from n78, so the default is [38, 78]. The 5G leg may re-attach for a few seconds; LTE anchor and PPP are not touched. Requires confirm: true and a specific user request. Read mc889_bands first; restoring a previous list uses this same tool with the old bands.',
+    {
+      confirm: z.literal(true),
+      bands: z.array(z.number().int().min(1).max(99)).min(1).max(21).default([38, 78])
+    },
+    async (args) => {
+      if (args.confirm !== true) return text({ ok: false, error: 'confirm_required', message: 'mc889_nr_lock requires confirm: true.' });
+      const bands = Array.isArray(args.bands) && args.bands.length ? args.bands : [38, 78];
+      if (!bands.includes(78)) return text({ ok: false, error: 'n78_required', message: 'La n78 deve restare sempre abilitata: includila in bands.' });
+      const login = await requireSession();
+      if (login) return login;
+      return text(parseJson(await runCli(['nr-lock', '--bands', bands.join(','), '--json', '--yes'], 60000)));
     });
 
   tool('mc889_get', 'ZTE MC889 goform fields',

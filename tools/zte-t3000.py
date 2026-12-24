@@ -423,6 +423,60 @@ def cmd_bands(client: ZteClient, args: argparse.Namespace) -> int:
     return 0
 
 
+NR_BANDS_KNOWN = {1, 2, 3, 5, 7, 8, 20, 28, 38, 41, 50, 51, 66, 70, 71,
+                  74, 75, 76, 77, 78, 79}
+
+
+def cmd_nr_lock(client: ZteClient, args: argparse.Namespace) -> int:
+    """Imposta la lista bande NR abilitate (lock 5G) sul MC889.
+
+    Comando goform WAN_PERFORM_NR5G_BAND_LOCK con nr5g_band_mask come lista
+    separata da virgole (verificato live il 2026-12-24: 38,78 applicato a
+    tutte e tre le liste generica/SA/NSA, ENDC n78 e PPP invariati).
+    Regola utente: la n78 deve restare sempre abilitata, e' la banda 5G
+    principale WindTre; le altre (es. n3 DSS di altre BTS) possono rubarla.
+    """
+    if not args.yes:
+        raise ZteError("nr-lock modifica la selezione bande 5G: serve --yes.")
+    try:
+        bands = sorted({int(x) for x in args.bands.split(",") if x.strip()})
+    except ValueError as exc:
+        raise ZteError(f"--bands non valido: {args.bands!r} (es. 38,78)") from exc
+    if not bands or not set(bands) <= NR_BANDS_KNOWN:
+        raise ZteError(f"Bande NR non valide: {bands} (note: {sorted(NR_BANDS_KNOWN)})")
+    if 78 not in bands:
+        raise ZteError("La n78 deve restare sempre abilitata: includila in --bands.")
+    client.ensure_auth()
+    fields = ["network_type", "nr5g_action_band", "nr5g_band_lock",
+              "nr5g_sa_band_lock", "nr5g_nsa_band_lock", "ppp_status",
+              "wan_ipaddr"]
+    before = client.get_fields(fields)
+    if not str(before.get("nr5g_band_lock") or ""):
+        raise ZteError("Sessione admin fantasma: campi bande vuoti, serve nuovo login.")
+    result = client.post_goform("WAN_PERFORM_NR5G_BAND_LOCK", {
+        "nr5g_band_mask": ",".join(str(b) for b in bands),
+    })
+    time.sleep(5)
+    after = client.get_fields(fields)
+    out = {
+        "ok": result.get("result") == "success",
+        "requested_bands": bands,
+        "result": result,
+        "before": before,
+        "after": after,
+    }
+    if args.json:
+        print_json(out)
+    else:
+        print(f"result               {result.get('result')}")
+        print(f"nr5g_band_lock       {before.get('nr5g_band_lock')} -> {after.get('nr5g_band_lock')}")
+        print(f"nr5g_sa_band_lock    {after.get('nr5g_sa_band_lock')}")
+        print(f"nr5g_nsa_band_lock   {after.get('nr5g_nsa_band_lock')}")
+        print(f"network_type         {after.get('network_type')}  nr5g_action_band={after.get('nr5g_action_band')}")
+        print(f"ppp_status           {after.get('ppp_status')}  wan_ipaddr={after.get('wan_ipaddr')}")
+    return 0 if out["ok"] else 1
+
+
 def lte_band_mask(bands: list[int]) -> int:
     mask = 0
     for band in bands:
@@ -778,6 +832,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Alla fine riapplica la maschera originale (tutte le bande)")
     p.add_argument("--yes", action="store_true", help="Conferma: puo' interrompere la WAN")
     p.set_defaults(func=cmd_ca_wake)
+
+    p = sub.add_parser("nr-lock", help="Imposta le bande NR abilitate, es. 38,78 (MC889, n78 obbligatoria)")
+    p.add_argument("--bands", default="38,78", help="Bande NR abilitate, es. 38,78")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--yes", action="store_true", help="Conferma: il 5G puo' riagganciarsi")
+    p.set_defaults(func=cmd_nr_lock)
 
     p = sub.add_parser("clients", help="Client restituiti da lan_station_list")
     p.add_argument("--json", action="store_true")
