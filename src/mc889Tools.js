@@ -122,11 +122,11 @@ export function addMc889Tools(server, audit = async () => {}) {
     });
 
   tool('mc889_ca_wake', 'ZTE MC889 wake LTE carrier aggregation',
-    'Replicates the manual band-selection trick that wakes LTE carrier aggregation on the MC889: applies the target LTE bands minus one toggle band, waits, then re-applies the full target set (default B1+B3+B7+B20 toggling B20), optionally restoring the original all-bands mask at the end, and observes the aggregated bands afterwards. Each apply can interrupt the WAN for some seconds. Requires confirm: true and a specific user request; never run it on a schedule without explicit user approval. Refuses to toggle the current anchor band.',
+    'Replicates the manual band-selection trick that wakes LTE carrier aggregation on the MC889: applies the target LTE bands minus one toggle band, waits, then re-applies the full target set (default B1+B3+B7+B20 toggling B1). Hard user rule: B7 and B20 are the carriers and must always stay selected; only toggle other bands (B1/B3), never 7 or 20, optionally restoring the original all-bands mask at the end, and observes the aggregated bands afterwards. Each apply can interrupt the WAN for some seconds. Requires confirm: true and a specific user request; never run it on a schedule without explicit user approval. Refuses to toggle B7/B20 or the current anchor band, and requires B7+B20 in the target set.',
     {
       confirm: z.literal(true),
       bands: z.array(z.number().int().min(1).max(64)).min(2).max(16).default([1, 3, 7, 20]),
-      toggle_band: z.number().int().min(1).max(64).default(20),
+      toggle_band: z.number().int().min(1).max(64).default(1),
       restore_original: z.boolean().default(false)
     },
     async (args) => {

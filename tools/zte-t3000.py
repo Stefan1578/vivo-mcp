@@ -480,6 +480,9 @@ def wait_mask(client: ZteClient, mask: int, timeout: float = 40.0) -> dict[str, 
 def cmd_ca_wake(client: ZteClient, args: argparse.Namespace) -> int:
     """Replica il trucco manuale: deseleziona una banda, applica, riseleziona, applica.
 
+    Regola utente 2026-12-24: B7 e B20 sempre selezionate, sono le portanti;
+    si alterna solo sulle altre bande (B1/B3).
+
     Forza il modem a rinegoziare l'aggregazione LTE con l'operatore.
     Ogni apply puo' interrompere la WAN per alcuni secondi.
     """
@@ -491,6 +494,14 @@ def cmd_ca_wake(client: ZteClient, args: argparse.Namespace) -> int:
         raise ZteError(f"--bands non valido: {args.bands!r} (es. 1,3,7,20)") from exc
     if len(bands) < 2 or args.toggle not in bands:
         raise ZteError("--toggle deve essere una delle bande in --bands (almeno 2 bande).")
+    if args.toggle in {7, 20}:
+        raise ZteError(
+            f"B{args.toggle} deve restare sempre selezionata (regola utente: B7 e B20 "
+            "sono le portanti, deselezionarle rischia di far cadere la connessione). "
+            "Alterna sulle altre bande, es. --toggle 1 o --toggle 3."
+        )
+    if not {7, 20} <= set(bands):
+        raise ZteError("--bands deve includere sempre B7 e B20 (portanti sempre selezionate).")
     client.ensure_auth()
     before = ca_snapshot(client)
     anchor = str(before.get("lte_band") or before.get("lte_ca_pcell_band") or "")
@@ -733,7 +744,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("ca-wake", help="Risveglia aggregazione LTE: deseleziona/riseleziona una banda (MC889)")
     p.add_argument("--bands", default="1,3,7,20", help="Bande LTE finali, es. 1,3,7,20")
-    p.add_argument("--toggle", type=int, default=20, help="Banda da deselezionare e riselezionare")
+    p.add_argument("--toggle", type=int, default=1, help="Banda da deselezionare e riselezionare (mai 7 o 20: portanti sempre selezionate)")
     p.add_argument("--pause", type=float, default=12.0, help="Secondi tra le due apply")
     p.add_argument("--observe", type=float, default=90.0, help="Secondi di osservazione CA dopo")
     p.add_argument("--restore-original", action="store_true",
