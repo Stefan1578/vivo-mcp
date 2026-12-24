@@ -124,10 +124,10 @@ export function addMc889Tools(server, audit = async () => {}) {
   tool('mc889_ca_wake', 'ZTE MC889 wake LTE carrier aggregation',
     'Replicates the manual band-selection trick that wakes LTE carrier aggregation on the MC889: applies the target LTE bands minus one toggle band, waits, then re-applies the full target set (default B1+B3+B7+B20 toggling B20), optionally restoring the original all-bands mask at the end, and observes the aggregated bands afterwards. Each apply can interrupt the WAN for some seconds. Requires confirm: true and a specific user request; never run it on a schedule without explicit user approval. Refuses to toggle the current anchor band.',
     {
-      confirm: { type: 'boolean', description: 'Must be true: this changes band selection and can interrupt the WAN.' },
-      bands: { type: 'array', items: { type: 'integer', minimum: 1, maximum: 64 }, description: 'Final LTE band set. Default [1,3,7,20].' },
-      toggle_band: { type: 'integer', minimum: 1, maximum: 64, description: 'Band to deselect then reselect. Default 20.' },
-      restore_original: { type: 'boolean', description: 'Re-apply the original mask (all bands) after the wake sequence.' },
+      confirm: z.literal(true),
+      bands: z.array(z.number().int().min(1).max(64)).min(2).max(16).default([1, 3, 7, 20]),
+      toggle_band: z.number().int().min(1).max(64).default(20),
+      restore_original: z.boolean().default(false)
     },
     async (args) => {
       if (args.confirm !== true) return text({ ok: false, error: 'confirm_required', message: 'mc889_ca_wake requires confirm: true; it can interrupt the WAN.' });
