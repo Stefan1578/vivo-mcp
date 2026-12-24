@@ -421,6 +421,136 @@ def cmd_bands(client: ZteClient, args: argparse.Namespace) -> int:
     return 0
 
 
+def lte_band_mask(bands: list[int]) -> int:
+    mask = 0
+    for band in bands:
+        if not 1 <= band <= 64:
+            raise ZteError(f"Banda LTE non valida: {band}")
+        mask |= 1 << (band - 1)
+    return mask
+
+
+def parse_scell_info(raw: str) -> list[dict[str, Any]]:
+    """lte_multi_ca_scell_info: 'idx,pci,?,band,earfcn,bwMHz;' per cella secondaria."""
+    cells = []
+    for entry in str(raw or "").split(";"):
+        parts = entry.strip().split(",")
+        if len(parts) < 6 or not parts[3].isdigit():
+            continue
+        cells.append({
+            "pci": parts[1], "band": int(parts[3]),
+            "earfcn": parts[4], "bandwidth_mhz": parts[5],
+        })
+    return cells
+
+
+def ca_snapshot(client: ZteClient) -> dict[str, Any]:
+    data = client.get_fields([
+        "loginfo", "ppp_status", "network_type", "lte_band_lock",
+        "lte_ca_pcell_band", "lte_multi_ca_scell_info", "wan_lte_ca",
+        "nr5g_action_band",
+    ])
+    scells = parse_scell_info(data.get("lte_multi_ca_scell_info", ""))
+    pcell = str(data.get("lte_ca_pcell_band") or "")
+    bands = ([int(pcell)] if pcell.isdigit() else []) + [c["band"] for c in scells]
+    return {**data, "scells": scells, "aggregated_lte_bands": sorted(set(bands))}
+
+
+def apply_lte_bands(client: ZteClient, mask: int) -> dict[str, Any]:
+    return client.post_goform("BAND_SELECT", {
+        "is_gw_band": 0, "gw_band_mask": 0,
+        "is_lte_band": 1, "lte_band_mask": hex(mask),
+    })
+
+
+def wait_mask(client: ZteClient, mask: int, timeout: float = 40.0) -> dict[str, Any]:
+    deadline = time.time() + timeout
+    snap = ca_snapshot(client)
+    while time.time() < deadline:
+        try:
+            if int(str(snap.get("lte_band_lock") or "0"), 0) == mask:
+                return snap
+        except ValueError:
+            pass
+        time.sleep(3)
+        snap = ca_snapshot(client)
+    return snap
+
+
+def cmd_ca_wake(client: ZteClient, args: argparse.Namespace) -> int:
+    """Replica il trucco manuale: deseleziona una banda, applica, riseleziona, applica.
+
+    Forza il modem a rinegoziare l'aggregazione LTE con l'operatore.
+    Ogni apply puo' interrompere la WAN per alcuni secondi.
+    """
+    if not args.yes:
+        raise ZteError("ca-wake modifica la selezione bande e puo' interrompere la WAN: serve --yes.")
+    try:
+        bands = sorted({int(x) for x in args.bands.split(",") if x.strip()})
+    except ValueError as exc:
+        raise ZteError(f"--bands non valido: {args.bands!r} (es. 1,3,7,20)") from exc
+    if len(bands) < 2 or args.toggle not in bands:
+        raise ZteError("--toggle deve essere una delle bande in --bands (almeno 2 bande).")
+    client.ensure_auth()
+    before = ca_snapshot(client)
+    anchor = str(before.get("lte_band") or before.get("lte_ca_pcell_band") or "")
+    if anchor.isdigit() and int(anchor) == args.toggle:
+        raise ZteError(
+            f"B{args.toggle} e' la banda ancora attuale: deselezionarla butterebbe giu' la cella primaria. "
+            "Scegli un'altra banda da alternare con --toggle."
+        )
+    try:
+        original_mask = int(str(before.get("lte_band_lock") or "0"), 0)
+    except ValueError:
+        original_mask = 0
+    step1_bands = [b for b in bands if b != args.toggle]
+    steps = []
+    result1 = apply_lte_bands(client, lte_band_mask(step1_bands))
+    snap1 = wait_mask(client, lte_band_mask(step1_bands))
+    steps.append({"apply_bands": step1_bands, "mask": hex(lte_band_mask(step1_bands)),
+                  "response": result1, "mask_readback": snap1.get("lte_band_lock")})
+    if int(str(snap1.get("lte_band_lock") or "0"), 0) != lte_band_mask(step1_bands):
+        print_json({"ok": False, "stage": "step1", "before": before, "steps": steps,
+                    "error": "Maschera non applicata (AD/sessione/permessi?): nessuna seconda apply eseguita."})
+        return 1
+    time.sleep(args.pause)
+    result2 = apply_lte_bands(client, lte_band_mask(bands))
+    snap2 = wait_mask(client, lte_band_mask(bands))
+    steps.append({"apply_bands": bands, "mask": hex(lte_band_mask(bands)),
+                  "response": result2, "mask_readback": snap2.get("lte_band_lock")})
+    if int(str(snap2.get("lte_band_lock") or "0"), 0) != lte_band_mask(bands):
+        # Un solo retry, poi tentativo di ripristino maschera originale.
+        time.sleep(args.pause)
+        retry = apply_lte_bands(client, lte_band_mask(bands))
+        snap2 = wait_mask(client, lte_band_mask(bands))
+        steps.append({"retry_bands": bands, "response": retry,
+                      "mask_readback": snap2.get("lte_band_lock")})
+    if args.restore_original and original_mask and original_mask != lte_band_mask(bands):
+        time.sleep(args.pause)
+        result3 = apply_lte_bands(client, original_mask)
+        snap3 = wait_mask(client, original_mask)
+        steps.append({"restore_original_mask": hex(original_mask), "response": result3,
+                      "mask_readback": snap3.get("lte_band_lock")})
+    # Osserva l'aggregazione: a riposo la CA puo' disattivarsi, conta il massimo visto.
+    best: list[int] = []
+    deadline = time.time() + args.observe
+    after = ca_snapshot(client)
+    while True:
+        if len(after["aggregated_lte_bands"]) > len(best):
+            best = after["aggregated_lte_bands"]
+        if set(bands) <= set(best) or time.time() >= deadline:
+            break
+        time.sleep(5)
+        after = ca_snapshot(client)
+    print_json({
+        "ok": True, "before": before, "steps": steps, "after": after,
+        "best_aggregated_lte_bands": best,
+        "target_bands": bands,
+        "all_target_aggregated": set(bands) <= set(best),
+    })
+    return 0
+
+
 def cmd_clients(client: ZteClient, args: argparse.Namespace) -> int:
     client.ensure_auth()
     data = client.get_fields(["lan_station_list"])
@@ -600,6 +730,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("bands", help="Selezione bande LTE/5G: attive, abilitate, lock (MC889)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_bands)
+
+    p = sub.add_parser("ca-wake", help="Risveglia aggregazione LTE: deseleziona/riseleziona una banda (MC889)")
+    p.add_argument("--bands", default="1,3,7,20", help="Bande LTE finali, es. 1,3,7,20")
+    p.add_argument("--toggle", type=int, default=20, help="Banda da deselezionare e riselezionare")
+    p.add_argument("--pause", type=float, default=12.0, help="Secondi tra le due apply")
+    p.add_argument("--observe", type=float, default=90.0, help="Secondi di osservazione CA dopo")
+    p.add_argument("--restore-original", action="store_true",
+                   help="Alla fine riapplica la maschera originale (tutte le bande)")
+    p.add_argument("--yes", action="store_true", help="Conferma: puo' interrompere la WAN")
+    p.set_defaults(func=cmd_ca_wake)
 
     p = sub.add_parser("clients", help="Client restituiti da lan_station_list")
     p.add_argument("--json", action="store_true")

@@ -121,6 +121,25 @@ export function addMc889Tools(server, audit = async () => {}) {
       return text(parseJson(await runCli(['bands', '--json'])));
     });
 
+  tool('mc889_ca_wake', 'ZTE MC889 wake LTE carrier aggregation',
+    'Replicates the manual band-selection trick that wakes LTE carrier aggregation on the MC889: applies the target LTE bands minus one toggle band, waits, then re-applies the full target set (default B1+B3+B7+B20 toggling B20), optionally restoring the original all-bands mask at the end, and observes the aggregated bands afterwards. Each apply can interrupt the WAN for some seconds. Requires confirm: true and a specific user request; never run it on a schedule without explicit user approval. Refuses to toggle the current anchor band.',
+    {
+      confirm: { type: 'boolean', description: 'Must be true: this changes band selection and can interrupt the WAN.' },
+      bands: { type: 'array', items: { type: 'integer', minimum: 1, maximum: 64 }, description: 'Final LTE band set. Default [1,3,7,20].' },
+      toggle_band: { type: 'integer', minimum: 1, maximum: 64, description: 'Band to deselect then reselect. Default 20.' },
+      restore_original: { type: 'boolean', description: 'Re-apply the original mask (all bands) after the wake sequence.' },
+    },
+    async (args) => {
+      if (args.confirm !== true) return text({ ok: false, error: 'confirm_required', message: 'mc889_ca_wake requires confirm: true; it can interrupt the WAN.' });
+      const login = await requireSession();
+      if (login) return login;
+      const cliArgs = ['ca-wake', '--yes'];
+      if (Array.isArray(args.bands) && args.bands.length) cliArgs.push('--bands', args.bands.join(','));
+      if (args.toggle_band) cliArgs.push('--toggle', String(args.toggle_band));
+      if (args.restore_original) cliArgs.push('--restore-original');
+      return text(parseJson(await runCli(cliArgs, 300000)));
+    });
+
   tool('mc889_get', 'ZTE MC889 goform fields',
     'Read named goform fields from the ZTE MC889. Sensitive fields (password, PSK, secret, token, IMEI/IMSI, PIN/PUK, GPS) are blocked or redacted by the CLI and cannot be revealed through MCP. Set authenticated=false only for fields the device exposes without login.',
     {
